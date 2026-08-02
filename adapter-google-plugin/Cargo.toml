@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-google-plugin"
+name = "adapter-google-plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,11 +13,11 @@ crate-type = ["rlib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-google = { path = "../cal-adapter-google" }
+adapter-google = { path = "../adapter-google" }
 cal-core.workspace = true
 # Google Drive as a sync target rides on the same account: one sign-in, one
 # row, two roles — and, since the fold, one crate. Drive is
-# `cal-adapter-google::drive`.
+# `adapter-google::drive`.
 sync-core.workspace = true
 base64 = "0.22"
 # `interactive_auth` runs the OAuth token exchange over HTTP.

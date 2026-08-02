@@ -1,5 +1,5 @@
 [package]
-name = "cal-adapter-google-cdylib"
+name = "adapter-google-cdylib"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 plugin-sdk.workspace = true
-cal-adapter-google-plugin = { path = "../cal-adapter-google-plugin" }
+adapter-google-plugin = { path = "../adapter-google-plugin" }
 
 [lints]
 workspace = true

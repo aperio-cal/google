@@ -31,9 +31,9 @@
 
 use std::os::raw::{c_char, c_void};
 
+use adapter_google::drive::{DriveSyncAdapter, GoogleDriveAccountConfig};
+use adapter_google::{GoogleAdapter, TokenSet};
 use base64::Engine as _;
-use cal_adapter_google::drive::{DriveSyncAdapter, GoogleDriveAccountConfig};
-use cal_adapter_google::{GoogleAdapter, TokenSet};
 use cal_core::adapter::{Capability, Credentials as CalCredentials};
 use cal_core::types::{AttendeeStatus, ContactPhoto, DateRange, NewContact, NewEvent, NewTask};
 use cal_core::{CalendarFeature, ContactsFeature, TasksFeature};

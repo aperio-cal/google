@@ -334,7 +334,7 @@ impl CalendarFeature for GoogleAdapter {
             // Token expired / invalidated by Google — drop it and resync.
             Err(GoogleError::Http { status: 410, .. }) => {
                 tracing::warn!(
-                    target: "cal_adapter_google",
+                    target: "adapter_google",
                     calendar = %calendar_id,
                     "Google sync token expired (410); doing a full re-sync",
                 );
@@ -608,7 +608,7 @@ impl ContactsFeature for GoogleAdapter {
             // The People API expires sync tokens with a 400 — re-sync.
             Err(GoogleError::Http { status: 400, .. }) => {
                 tracing::warn!(
-                    target: "cal_adapter_google::contacts",
+                    target: "adapter_google::contacts",
                     "Other Contacts sync token expired (400); doing a full re-sync",
                 );
                 self.other_contacts_full_changeset().await

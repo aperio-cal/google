@@ -1,7 +1,7 @@
 //! OAuth 2.0 PKCE flow for Google's installed-app model,
 //! Drive-API scoped.
 //!
-//! Same shape as `cal-adapter-google`'s `auth.rs` and the
+//! Same shape as `adapter-google`'s `auth.rs` and the
 //! Dropbox adapter's `oauth.rs`. The only Google-specific bits
 //! are the scope (`drive.file` — covers exactly the files this
 //! app creates, never the rest of the user's Drive) and the
@@ -26,7 +26,7 @@
 //!      expires_in.
 //!
 //! Google requires `client_secret` for all installed apps —
-//! unlike Dropbox's optional secret. The cal-adapter-google
+//! unlike Dropbox's optional secret. The adapter-google
 //! crate's docstring sums up the rationale verbatim: "Desktop
 //! apps store the client secret in the source code. In this
 //! context, the client secret is not treated as a secret."
@@ -384,7 +384,7 @@ async fn parse_token_response(
 }
 
 /// Mini in-house urlencoded body builder. Same helper as in
-/// cal-adapter-google + sync-adapter-dropbox; avoids pulling
+/// adapter-google + adapter-dropbox; avoids pulling
 /// in `serde_urlencoded` as a direct dependency for one call.
 mod serde_urlencoded {
     pub fn to_string(pairs: &[(&str, &str)]) -> Result<String, std::fmt::Error> {

@@ -232,7 +232,7 @@ async fn list_other_contacts(state: &ApiState) -> GoogleResult<Vec<Contact>> {
             Ok(r) => r,
             Err(GoogleError::Http { status: 403, .. }) => {
                 tracing::debug!(
-                    target: "cal_adapter_google::contacts",
+                    target: "adapter_google::contacts",
                     "Other Contacts unavailable (scope not granted or feature off)",
                 );
                 return Ok(Vec::new());
@@ -289,7 +289,7 @@ pub async fn other_contacts_full(state: &ApiState) -> GoogleResult<(Vec<Contact>
             Ok(r) => r,
             Err(GoogleError::Http { status: 403, .. }) => {
                 tracing::debug!(
-                    target: "cal_adapter_google::contacts",
+                    target: "adapter_google::contacts",
                     "Other Contacts unavailable (scope not granted or feature off)",
                 );
                 return Ok((Vec::new(), None));
@@ -413,7 +413,7 @@ async fn list_directory_people(state: &ApiState) -> GoogleResult<Vec<Contact>> {
             Ok(r) => r,
             Err(e) if directory_unavailable(&e) => {
                 tracing::debug!(
-                    target: "cal_adapter_google::contacts",
+                    target: "adapter_google::contacts",
                     error = ?e,
                     "Directory unavailable (personal / non-Workspace account); returning empty",
                 );
@@ -458,7 +458,7 @@ pub async fn search_contacts(state: &ApiState, query: &str) -> GoogleResult<Vec<
             Ok(h) => h,
             Err(err) => {
                 tracing::debug!(
-                    target: "cal_adapter_google::contacts",
+                    target: "adapter_google::contacts",
                     ?err,
                     "search source returned no usable results",
                 );
