@@ -20,7 +20,8 @@
 //!     regular contact, `members = None`.
 //!   - **ContactGroup** (`resourceName=contactGroups/abc…`)
 //!     becomes a distribution-list contact, `members =
-//!     Some([{name, email}…])`. Member emails are looked up from
+//!     Some([{name, email, reference}…])`, the reference being
+//!     the person's `resourceName`. Members are looked up from
 //!     the people listing's `memberships` join key — Google
 //!     stores membership on the *person*, not the group, so we
 //!     have to invert that during the mapping pass.
@@ -40,7 +41,7 @@
 //! detect lost-update conflicts. We round-trip `Contact.etag`
 //! transparently — the trait surface already carries it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
 use cal_core::contact_limits::{ContactLimit, ContactLimits, ContactPart};
@@ -174,18 +175,11 @@ async fn list_personal_contacts(state: &ApiState) -> GoogleResult<Vec<Contact>> 
     let people = list_all_people(state).await?;
     let groups = list_all_contact_groups(state).await?;
 
-    // Build a lookup so each ContactGroup can resolve its
-    // members back to {name, email} pairs from the already-
-    // fetched people set. Google stores membership on the
-    // *person* side, so each person knows which groups they're
-    // in — we invert that here.
+    // Google stores membership on the *person* side, so each
+    // person knows which groups they're in — we invert that here.
     let mut group_members: HashMap<String, Vec<GroupMember>> = HashMap::new();
     for person in &people {
         let member = as_member(person);
-        // The picker can't act on one without an address: only `whole_group` tells of them.
-        if member.email.is_empty() {
-            continue;
-        }
         for group in groups_of(person) {
             let members = group_members.entry(group.to_string()).or_default();
             members.push(member.clone());
@@ -228,19 +222,8 @@ fn as_member(person: &Person) -> GroupMember {
     GroupMember {
         name: Some(best_display_name(person)).filter(|name| !name.is_empty()),
         email: primary_email(person).unwrap_or_default(),
+        reference: Some(person.resource_name.clone()),
     }
-}
-
-/// The group `seen` with all its members, also those without an address, whom a listing leaves
-/// out.
-pub async fn whole_group(state: &ApiState, seen: &Contact) -> GoogleResult<Contact> {
-    let people = list_all_people(state).await?;
-    let is_in = |person: &&Person| groups_of(person).any(|group| group == seen.id);
-    let members = people.iter().filter(is_in).map(as_member).collect();
-    Ok(Contact {
-        members: Some(members),
-        ..seen.clone()
-    })
 }
 
 /// Page `/v1/otherContacts` and return its rows mapped onto
@@ -479,8 +462,56 @@ async fn list_directory_people(state: &ApiState) -> GoogleResult<Vec<Contact>> {
 /// account) doesn't sink personal hits. Results are deduped by
 /// resourceName because the same address can appear in both
 /// personal + Other or personal + Directory.
+///
+/// A source that gave no answer gives no hits. Where none answered and one was
+/// busy, the search says that rather than "no matches" (decision 270), with the
+/// longest wait one named (§9.4.5a).
 pub async fn search_contacts(state: &ApiState, query: &str) -> GoogleResult<Vec<Contact>> {
-    search_sources(state, query, false).await
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (personal, other, directory) = tokio::join!(
+        search_personal_contacts(state, trimmed),
+        search_other_contacts(state, trimmed),
+        search_directory_people(state, trimmed),
+    );
+    let mut out: Vec<Contact> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    // Whether a source answered the query, and a busy one's answer.
+    let mut answered = false;
+    let mut busy: Option<GoogleError> = None;
+    for batch in [personal.map(Some), other.map(Some), directory] {
+        let hits = match batch {
+            Ok(Some(h)) => {
+                answered = true;
+                h
+            }
+            // No directory for this account: no answer to the query.
+            Ok(None) => continue,
+            Err(err @ GoogleError::Busy { .. }) => {
+                busy = Some(keep_busy(busy.take(), err));
+                continue;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: "adapter_google::contacts",
+                    ?err,
+                    "search source returned no usable results",
+                );
+                continue;
+            }
+        };
+        for contact in hits {
+            if seen.insert(contact.id.clone()) {
+                out.push(contact);
+            }
+        }
+    }
+    match busy.filter(|_| !answered) {
+        Some(busy) => Err(busy),
+        None => Ok(out),
+    }
 }
 
 /// The wait a busy answer named, `None` for any other error.
@@ -518,80 +549,6 @@ fn keep_busy(kept: Option<GoogleError>, err: GoogleError) -> GoogleError {
         }
     }
     said
-}
-
-/// [`search_contacts`]; `strict` for finding a group's members (decision
-/// 270): a source that answered "nothing for this account" — a 4xx other
-/// than a refused sign-in — still gives no hits, but one that gave no
-/// answer — busy, unreached, a server error — fails the search. A member it
-/// missed would be left out of the group, or taken out of it. Where several
-/// sources were busy, the search names the longest wait one named, in both
-/// modes (§9.4.5a): every source was asked already; and a busy one goes
-/// before another failure, its wait being the account's.
-async fn search_sources(state: &ApiState, query: &str, strict: bool) -> GoogleResult<Vec<Contact>> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (personal, other, directory) = tokio::join!(
-        search_personal_contacts(state, trimmed),
-        search_other_contacts(state, trimmed),
-        search_directory_people(state, trimmed),
-    );
-    let mut out: Vec<Contact> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Whether a source answered the query, a busy one's answer, and (strict)
-    // the first other source that gave none.
-    let mut answered = false;
-    let mut busy: Option<GoogleError> = None;
-    let mut unanswered: Option<GoogleError> = None;
-    for batch in [personal.map(Some), other.map(Some), directory] {
-        let hits = match batch {
-            Ok(Some(h)) => {
-                answered = true;
-                h
-            }
-            // No directory for this account: no answer to the query.
-            Ok(None) => continue,
-            Err(err @ GoogleError::Busy { .. }) => {
-                busy = Some(keep_busy(busy.take(), err));
-                continue;
-            }
-            Err(err) if strict && !answered_with_nothing(&err) => {
-                unanswered.get_or_insert(err);
-                continue;
-            }
-            Err(err) => {
-                tracing::debug!(
-                    target: "adapter_google::contacts",
-                    ?err,
-                    "search source returned no usable results",
-                );
-                continue;
-            }
-        };
-        for contact in hits {
-            if seen.insert(contact.id.clone()) {
-                out.push(contact);
-            }
-        }
-    }
-    // Strict: a source that gave no answer fails the search, a busy one
-    // first. Otherwise: no source answered and one was busy, that rather
-    // than "no matches" (decision 270); any answer gives what it found.
-    if let Some(busy) = busy.filter(|_| strict || !answered) {
-        return Err(busy);
-    }
-    if let Some(err) = unanswered {
-        return Err(err);
-    }
-    Ok(out)
-}
-
-/// Whether a search source answered that it has nothing for this account:
-/// a 4xx, not a refused sign-in.
-fn answered_with_nothing(err: &GoogleError) -> bool {
-    matches!(err, GoogleError::Http { status, .. } if (400..500).contains(status) && *status != 401)
 }
 
 async fn search_personal_contacts(state: &ApiState, query: &str) -> GoogleResult<Vec<Contact>> {
@@ -956,10 +913,8 @@ fn google_date_parts(date: &PersonDate) -> serde_json::Value {
 
 async fn create_contact_group(state: &ApiState, new: NewContact) -> GoogleResult<Contact> {
     // The members are found before anything is written (decision 270): a
-    // search that got no answer leaves nothing created.
-    let asked = new.members.unwrap_or_default();
-    let found = resolve_members(state, &asked).await?;
-    let (member_ids, members): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    // read that got no answer leaves nothing created.
+    let members = known_members(state, new.members.unwrap_or_default(), &[]).await?;
     let url = format!("{}/contactGroups", state.people_base);
     let body = serde_json::json!({
         "contactGroup": {
@@ -970,7 +925,7 @@ async fn create_contact_group(state: &ApiState, new: NewContact) -> GoogleResult
     // members:modify in a second pass — `contactGroups.create` doesn't take
     // initial members in its request shape. The group stands now: a failure
     // leaves the change saved in part (decision 277).
-    apply_group_members_ids(state, &group.resource_name, &member_ids, &[])
+    apply_group_members_ids(state, &group.resource_name, &references(&members), &[])
         .await
         .map_err(|err| err.after_landed(cal_core::MEMBERS_STEP))?;
     // Those that were left out are not in it.
@@ -980,15 +935,8 @@ async fn create_contact_group(state: &ApiState, new: NewContact) -> GoogleResult
 async fn update_contact_group(state: &ApiState, contact: Contact) -> GoogleResult<Contact> {
     // Everything is read before anything is written (decision 270): a read
     // that got no answer leaves nothing changed. Diff membership against
-    // what the server currently has — a `GET ?maxMembers=N` returns the
-    // members, and the name.
-    let existing_url = format!(
-        "{}/{}?maxMembers=1000&groupFields=name,groupType,memberCount,metadata",
-        state.people_base, contact.id,
-    );
-    let existing: ContactGroup = get_absolute(state, &existing_url)
-        .await
-        .map_err(read_before_write)?;
+    // what the server currently has.
+    let existing = group_with_members(state, &contact.id).await?;
     // The name goes out with the group's version, its members without one: what
     // somebody else put into the group since would go again.
     if let (Some(seen), Some(held)) = (&contact.etag, &existing.etag) {
@@ -1002,9 +950,9 @@ async fn update_contact_group(state: &ApiState, contact: Contact) -> GoogleResul
     let existing_member_ids: Vec<String> =
         existing.member_resource_names.clone().unwrap_or_default();
 
-    let desired_members = contact.members.clone().unwrap_or_default();
-    let desired = resolve_members(state, &desired_members).await?;
-    let desired_member_ids: Vec<String> = desired.into_iter().map(|(id, _)| id).collect();
+    let members = contact.members.clone().unwrap_or_default();
+    let members = known_members(state, members, &existing_member_ids).await?;
+    let desired_member_ids = references(&members);
 
     let to_add: Vec<String> = desired_member_ids
         .iter()
@@ -1044,40 +992,99 @@ async fn update_contact_group(state: &ApiState, contact: Contact) -> GoogleResul
                 err
             }
         })?;
-    Ok(group_to_contact(
-        group,
-        desired_members,
-        GOOGLE_CONTACT_LIST_ID,
-    ))
+    Ok(group_to_contact(group, members, GOOGLE_CONTACT_LIST_ID))
 }
 
-/// The person resource names of `members`, each with its member, found by address. Google's group
-/// membership is keyed by resourceName, not email, so each one is looked up
-/// with a search — one round-trip per member, easier than keeping a parallel
-/// cache. An address not in the address book has none and is left out (the
-/// People API takes only existing people in `resourceNamesToAdd`); a search
-/// that got no answer fails it all ([`search_sources`]).
-async fn resolve_members(
-    state: &ApiState,
-    members: &[GroupMember],
-) -> GoogleResult<Vec<(String, GroupMember)>> {
-    let mut found = Vec::with_capacity(members.len());
-    for member in members {
-        let hits = search_sources(state, &member.email, true).await?;
-        if let Some(hit) = hits.into_iter().find(|c| {
-            c.emails
-                .iter()
-                .any(|e| e.value.eq_ignore_ascii_case(&member.email))
-        }) {
-            // Skip group-contacts in the search results — only
-            // people can be members of groups.
-            if !hit.id.starts_with("contactGroups/") {
-                found.push((hit.id, member.clone()));
-            }
+/// A group with everybody in it. Google names as many as it is asked for, and how many there are.
+async fn group_with_members(state: &ApiState, id: &str) -> GoogleResult<ContactGroup> {
+    let mut asked = MEMBERS_AT_ONCE;
+    loop {
+        let url = format!(
+            "{}/{id}?maxMembers={asked}&groupFields=name,groupType,memberCount,metadata",
+            state.people_base,
+        );
+        let group: ContactGroup = get_absolute(state, &url).await.map_err(read_before_write)?;
+        let there = group.member_count.unwrap_or(0);
+        if there <= asked {
+            return Ok(group);
         }
+        asked = there;
     }
-    Ok(found)
 }
+
+/// Those of `members` who are in the address book, with the resource name by which a group has
+/// them. Whoever is among `existing` has it, and so does whoever it still names in the book:
+/// Google may give a person another one. Anybody else is found by an address, of several with
+/// that address the one of the same name, and of those one who is not named yet. Who was a member
+/// already is nobody of another name or address, unless that one is in the group too: then it is
+/// them. Somebody asked for twice is answered twice, so nobody takes them for missing. An address
+/// of nobody is left out: Google takes only people of the address book into a group.
+async fn known_members(
+    state: &ApiState,
+    members: Vec<GroupMember>,
+    existing: &[String],
+) -> GoogleResult<Vec<GroupMember>> {
+    let is_in = |it: &GroupMember| {
+        it.reference
+            .as_ref()
+            .is_some_and(|it| existing.contains(it))
+    };
+    if members.iter().all(is_in) {
+        return Ok(members);
+    }
+    let people = list_all_people(state).await?;
+    let stays = |it: &GroupMember| {
+        let named = |person: &Person| it.reference.as_ref() == Some(&person.resource_name);
+        is_in(it) || people.iter().any(named)
+    };
+    let stay = members.iter().filter(|it| stays(it));
+    let mut taken: HashSet<String> = stay.filter_map(|it| it.reference.clone()).collect();
+    let mut known = Vec::with_capacity(members.len());
+    for member in members {
+        if stays(&member) {
+            known.push(member);
+            continue;
+        }
+        let fits = |person: &&Person| {
+            let has_it = has_address(person, &member.email);
+            let is_called_so = member.name.as_deref() == Some(&best_display_name(person));
+            let may_be = match &member.reference {
+                Some(_) if existing.contains(&person.resource_name) => has_it || is_called_so,
+                Some(_) => has_it && is_called_so,
+                None => has_it,
+            };
+            let is_taken = taken.contains(&person.resource_name);
+            may_be.then_some((!is_called_so, is_taken, !has_it))
+        };
+        let fitting = people.iter().filter_map(|it| Some((fits(&it)?, it)));
+        let Some((_, person)) = fitting.min_by_key(|(how, _)| *how) else {
+            continue;
+        };
+        taken.insert(person.resource_name.clone());
+        known.push(GroupMember {
+            reference: Some(person.resource_name.clone()),
+            ..member
+        });
+    }
+    Ok(known)
+}
+
+/// The resource names of `members`, each once.
+fn references(members: &[GroupMember]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let all = members.iter().filter_map(|it| it.reference.clone());
+    all.filter(|it| seen.insert(it.clone())).collect()
+}
+
+/// Whether `address` is one of those of `person`.
+fn has_address(person: &Person, address: &str) -> bool {
+    let theirs = person.email_addresses.as_deref().unwrap_or_default();
+    let mut theirs = theirs.iter().filter_map(|it| it.value.as_deref());
+    theirs.any(|it| it.trim().eq_ignore_ascii_case(address.trim()))
+}
+
+/// As many people as Google takes into a group and out of it with one request.
+const MEMBERS_AT_ONCE: usize = 1000;
 
 async fn apply_group_members_ids(
     state: &ApiState,
@@ -1085,15 +1092,24 @@ async fn apply_group_members_ids(
     to_add: &[String],
     to_remove: &[String],
 ) -> GoogleResult<()> {
-    if to_add.is_empty() && to_remove.is_empty() {
-        return Ok(());
-    }
     let url = format!("{}/{group_resource_name}/members:modify", state.people_base,);
-    let body = serde_json::json!({
-        "resourceNamesToAdd": to_add,
-        "resourceNamesToRemove": to_remove,
-    });
-    let _: serde_json::Value = post_absolute(state, &url, &body).await?;
+    let come = to_add.iter().map(|it| (it, true));
+    let all: Vec<(&String, bool)> = come.chain(to_remove.iter().map(|it| (it, false))).collect();
+    for (at, some) in all.chunks(MEMBERS_AT_ONCE).enumerate() {
+        let those = |comes: bool| -> Vec<&String> {
+            let those = some.iter().filter(|it| it.1 == comes);
+            those.map(|it| it.0).collect()
+        };
+        let body = serde_json::json!({
+            "resourceNamesToAdd": those(true),
+            "resourceNamesToRemove": those(false),
+        });
+        let sent: GoogleResult<serde_json::Value> = post_absolute(state, &url, &body).await;
+        sent.map_err(|err| match at {
+            0 => err,
+            _ => err.after_landed(cal_core::MEMBERS_STEP),
+        })?;
+    }
     Ok(())
 }
 
@@ -1801,6 +1817,8 @@ struct ContactGroup {
     /// Populated by `GET /contactGroups/{id}?maxMembers=N`.
     /// Each entry is a person resourceName.
     member_resource_names: Option<Vec<String>>,
+    /// How many it has, more than are named where fewer were asked for.
+    member_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2129,11 +2147,9 @@ mod tests {
             name: Some("Friends".into()),
             group_type: Some("USER_CONTACT_GROUP".into()),
             member_resource_names: None,
+            member_count: None,
         };
-        let members = vec![GroupMember {
-            name: Some("Anna".into()),
-            email: "anna@example.com".into(),
-        }];
+        let members = vec![typed(Some("Anna"), "anna@example.com")];
         let c = group_to_contact(g, members.clone(), GOOGLE_CONTACT_LIST_ID);
         assert_eq!(c.id, "contactGroups/abc");
         assert_eq!(c.display_name, "Friends");
@@ -2571,41 +2587,55 @@ mod tests {
 
     use mockito::Matcher;
 
-    /// The three search sources: the personal one finds `a@x.de` as
-    /// `people/c1` (or answers `personal_status`), the other two answer
-    /// that they have nothing for this account.
-    async fn searches(server: &mut Server, personal_status: usize) -> Vec<mockito::Mock> {
-        let personal = server
-            .mock("GET", Matcher::Regex(r"^/people:searchContacts\?".into()))
-            .with_status(personal_status)
-            .with_body(
-                r#"{"results":[{"person":{"resourceName":"people/c1","emailAddresses":[{"value":"a@x.de"}]}}]}"#,
-            )
+    /// The address book: Ada and Cy, who has no address, are in the group; Bo and Di, who share
+    /// one, are not. `status` is what Google answers.
+    async fn people(server: &mut Server, status: usize) -> mockito::Mock {
+        let person = |id: &str, name: &str, emails: &[&str], group: &str| {
+            let emails: Vec<_> = emails
+                .iter()
+                .map(|it| serde_json::json!({"value": it}))
+                .collect();
+            serde_json::json!({
+                "resourceName": format!("people/{id}"),
+                "names": [{"displayName": name}],
+                "emailAddresses": emails,
+                "memberships": [{"contactGroupMembership": {
+                    "contactGroupResourceName": format!("contactGroups/{group}"),
+                }}],
+            })
+        };
+        let people = [
+            person("c1", "Ada", &["a@x.de"], "g1"),
+            person("c2", "Cy", &[], "g1"),
+            person("c3", "Bo", &["x@x.de"], "myContacts"),
+            person("c4", "Di", &["d@x.de", "X@x.de"], "myContacts"),
+        ];
+        server
+            .mock("GET", Matcher::Regex(r"^/people/me/connections\?".into()))
+            .with_status(status)
+            .with_body(serde_json::json!({ "connections": people }).to_string())
             .create_async()
-            .await;
-        let other = server
-            .mock("GET", Matcher::Regex(r"^/otherContacts:search\?".into()))
-            .with_status(403)
-            .with_body(r#"{"error":{"code":403,"message":"insufficient scope"}}"#)
-            .create_async()
-            .await;
-        let directory = server
-            .mock(
-                "GET",
-                Matcher::Regex(r"^/people:searchDirectoryPeople\?".into()),
-            )
-            .with_status(400)
-            .with_body(r#"{"error":{"status":"FAILED_PRECONDITION"}}"#)
-            .create_async()
-            .await;
-        vec![personal, other, directory]
+            .await
+    }
+
+    /// Whom somebody typed.
+    fn typed(name: Option<&str>, email: &str) -> GroupMember {
+        GroupMember {
+            name: name.map(Into::into),
+            email: email.into(),
+            reference: None,
+        }
+    }
+
+    fn known(id: &str, member: GroupMember) -> GroupMember {
+        GroupMember {
+            reference: Some(format!("people/{id}")),
+            ..member
+        }
     }
 
     fn members() -> Vec<GroupMember> {
-        vec![GroupMember {
-            name: None,
-            email: "a@x.de".into(),
-        }]
+        vec![known("c1", typed(Some("Ada"), "a@x.de"))]
     }
 
     fn new_group() -> NewContact {
@@ -2650,14 +2680,13 @@ mod tests {
             .await
     }
 
-    /// The members are found before the group is created: a search that
-    /// got no answer leaves nothing created, while a source that answered it
-    /// has nothing for the account counts as no hits.
+    /// The members are found before the group is created: a read that got no
+    /// answer leaves nothing created.
     #[tokio::test]
     async fn a_group_is_created_only_once_its_members_are_found() {
         for status in [429, 500] {
             let mut server = Server::new_async().await;
-            let _searches = searches(&mut server, status).await;
+            let _people = people(&mut server, status).await;
             let created = never(&mut server, "POST", r"^/contactGroups$").await;
             let err = create_contact_group(&fixture_state(&server.url()), new_group())
                 .await
@@ -2670,29 +2699,11 @@ mod tests {
         }
     }
 
-    /// The group stands once it is created: members that did not land leave
-    /// the change saved in part.
-    /// One Google knows no person of is not in the group, and the answer says so.
-    /// A listing leaves out who has no address. Read by itself, a group has them all.
+    /// One without an address is a member as well.
     #[tokio::test]
-    async fn a_whole_group_has_its_members_without_an_address() {
+    async fn a_listed_group_has_all_its_members() {
         let mut server = Server::new_async().await;
-        let in_group = |name: &str, more: &str| {
-            format!(
-                r#"{{"resourceName":"people/{name}","names":[{{"displayName":"{name}"}}],{more}
-                    "memberships":[{{"contactGroupMembership":
-                        {{"contactGroupResourceName":"contactGroups/g1"}}}}]}}"#
-            )
-        };
-        let ada = in_group("Ada", r#""emailAddresses":[{"value":"ada@example.org"}],"#);
-        let emmy = in_group("Emmy", r#""phoneNumbers":[{"value":"1"}],"#);
-        let other = r#"{"resourceName":"people/Grace","names":[{"displayName":"Grace"}]}"#;
-        let _people = server
-            .mock("GET", Matcher::Regex("/people/me/connections".into()))
-            .with_body(format!(r#"{{"connections":[{ada},{emmy},{other}]}}"#))
-            .expect(2)
-            .create_async()
-            .await;
+        let _people = people(&mut server, 200).await;
         let _groups = server
             .mock("GET", Matcher::Regex("/contactGroups".into()))
             .with_body(
@@ -2704,14 +2715,8 @@ mod tests {
         let state = fixture_state(&server.url());
         let rows = get_contacts(&state, GOOGLE_CONTACT_LIST_ID).await.unwrap();
         let listed = rows.into_iter().find(|row| row.members.is_some()).unwrap();
-        let member = |name: &str, email: &str| GroupMember {
-            name: Some(name.into()),
-            email: email.into(),
-        };
-        let ada = member("Ada", "ada@example.org");
-        assert_eq!(listed.members, Some(vec![ada.clone()]));
-        let whole = whole_group(&state, &listed).await.unwrap();
-        assert_eq!(whole.members, Some(vec![ada, member("Emmy", "")]));
+        let cy = known("c2", typed(Some("Cy"), ""));
+        assert_eq!(listed.members, Some([members(), vec![cy]].concat()));
     }
 
     /// Google may know no year, and is not told the one that stands for none.
@@ -2729,10 +2734,11 @@ mod tests {
         }
     }
 
+    /// One Google knows no person of is not in the group, and the answer says so.
     #[tokio::test]
     async fn a_new_group_has_only_the_members_google_knows() {
         let mut server = Server::new_async().await;
-        let _found = searches(&mut server, 200).await;
+        let _people = people(&mut server, 200).await;
         let mut mocks = Vec::new();
         for (path, body) in [
             (
@@ -2750,19 +2756,109 @@ mod tests {
             );
         }
         let mut new = new_group();
-        new.members.as_mut().unwrap().push(GroupMember {
-            name: None,
-            email: "nobody@x.de".into(),
-        });
+        let asked = new.members.as_mut().unwrap();
+        asked.push(typed(None, "nobody@x.de"));
         let state = fixture_state(&server.url());
         let group = create_contact_group(&state, new).await.unwrap();
-        assert_eq!(group.members, Some(members()));
+        let ada = known("c1", typed(None, "a@x.de"));
+        assert_eq!(group.members, Some(vec![ada]));
     }
 
+    /// Whoever is typed is found by any address, and of two who share one the one named, or who
+    /// is not there yet.
+    #[tokio::test]
+    async fn a_typed_member_is_found_by_an_address() {
+        let mut server = Server::new_async().await;
+        let _people = people(&mut server, 200).await;
+        let state = fixture_state(&server.url());
+        let (bo, di) = (typed(Some("Bo"), "x@x.de"), typed(Some("Di"), "x@x.de"));
+        let nameless = typed(None, "x@x.de");
+        for (asked, found) in [
+            (vec![nameless.clone()], "c3"),
+            (vec![di.clone()], "c4"),
+            (vec![di.clone(), nameless.clone()], "c4 c3"),
+            (vec![nameless.clone(), known("c3", bo.clone())], "c4 c3"),
+            (vec![known("c3", bo.clone()), di, nameless], "c3 c4"),
+            // A second line for somebody is nobody else.
+            (vec![known("c3", bo.clone()), bo.clone()], "c3"),
+            // Whom Google calls something else by now is found again.
+            (vec![known("c9", bo)], "c3"),
+            (vec![known("c9", typed(Some("Eve"), "x@x.de"))], ""),
+            (
+                vec![typed(None, "D@x.de"), typed(None, "nobody@x.de")],
+                "c4",
+            ),
+        ] {
+            let members = known_members(&state, asked.clone(), &[]).await.unwrap();
+            let ids = references(&members).join(" ").replace("people/", "");
+            assert_eq!(ids, found, "{asked:?}");
+            let is_nobody =
+                |it: &&GroupMember| it.email == "nobody@x.de" || it.name.as_deref() == Some("Eve");
+            let nobody = asked.iter().filter(is_nobody).count();
+            assert_eq!(members.len(), asked.len() - nobody, "{asked:?}");
+        }
+    }
+
+    /// Whom Google calls something else by now is still in the group, with an address or without.
+    #[tokio::test]
+    async fn a_member_of_another_name_is_found_in_the_group() {
+        let mut server = Server::new_async().await;
+        let _people = people(&mut server, 200).await;
+        let state = fixture_state(&server.url());
+        let in_it = ["people/c2".to_owned(), "people/c4".to_owned()];
+        for (asked, found) in [
+            (typed(Some("Cy"), ""), "people/c2"),
+            (typed(Some("Diana"), "d@x.de"), "people/c4"),
+            (typed(Some("Bo"), "x@x.de"), "people/c3"),
+        ] {
+            let members = known_members(&state, vec![known("c9", asked)], &in_it).await;
+            assert_eq!(references(&members.unwrap()), [found]);
+        }
+    }
+
+    /// Google names a thousand members unless it is asked for more, and takes as many at once.
+    #[tokio::test]
+    async fn a_large_group_loses_whom_it_should() {
+        let mut server = Server::new_async().await;
+        let id = |at: usize| format!("people/c{at}");
+        let all: Vec<String> = (0..2500).map(id).collect();
+        let mut mocks = Vec::new();
+        for asked in [1000, 2500] {
+            let group = serde_json::json!({
+                "resourceName": "contactGroups/g1", "etag": "e1", "name": "Friends",
+                "memberCount": 2500, "memberResourceNames": all[..asked],
+            });
+            let path = format!(r"^/contactGroups/g1\?maxMembers={asked}&");
+            let mock = server.mock("GET", Matcher::Regex(path));
+            mocks.push(mock.with_body(group.to_string()).create_async().await);
+        }
+        for some in [1200..2200, 2200..2500] {
+            let gone: Vec<&String> = all[some].iter().collect();
+            let body = serde_json::json!({
+                "resourceNamesToAdd": [], "resourceNamesToRemove": gone,
+            });
+            let mock = server.mock("POST", "/contactGroups/g1/members:modify");
+            let mock = mock.match_body(Matcher::Json(body)).with_body("{}");
+            mocks.push(mock.create_async().await);
+        }
+        let stay = (0..1200).map(|at| known(&format!("c{at}"), typed(None, "")));
+        let edit = Contact {
+            members: Some(stay.collect()),
+            ..group_named("Friends")
+        };
+        let saved = update_contact_group(&fixture_state(&server.url()), edit).await;
+        assert_eq!(saved.unwrap().members.unwrap().len(), 1200);
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    /// The group stands once it is created: members that did not land leave
+    /// the change saved in part.
     #[tokio::test]
     async fn a_new_group_whose_members_did_not_land_is_saved_in_part() {
         let mut server = Server::new_async().await;
-        let _searches = searches(&mut server, 200).await;
+        let _people = people(&mut server, 200).await;
         let _created = server
             .mock("POST", "/contactGroups")
             .with_status(200)
@@ -2787,11 +2883,59 @@ mod tests {
         modified.assert_async().await;
     }
 
+    /// Who is in the group stays, also without an address, and nobody is looked up.
+    #[tokio::test]
+    async fn a_renamed_group_keeps_its_members() {
+        let mut server = Server::new_async().await;
+        let people = never(&mut server, "GET", r"^/people").await;
+        let _existing = group_as_it_stands(&mut server).await;
+        let _renamed = server
+            .mock("PUT", "/contactGroups/g1")
+            .with_body(r#"{"resourceName":"contactGroups/g1","etag":"e2","name":"Renamed"}"#)
+            .create_async()
+            .await;
+        let modified = never(&mut server, "POST", r"^/contactGroups/g1/members:modify").await;
+        let all = [members(), vec![known("c2", typed(Some("Cy"), ""))]].concat();
+        let edit = Contact {
+            members: Some(all.clone()),
+            ..group_named("Renamed")
+        };
+        let saved = update_contact_group(&fixture_state(&server.url()), edit).await;
+        assert_eq!(saved.unwrap().members, Some(all));
+        people.assert_async().await;
+        modified.assert_async().await;
+    }
+
+    /// Only who was taken out goes.
+    #[tokio::test]
+    async fn a_member_goes_and_another_comes() {
+        let mut server = Server::new_async().await;
+        let _people = people(&mut server, 200).await;
+        let _existing = group_as_it_stands(&mut server).await;
+        let modified = server
+            .mock("POST", "/contactGroups/g1/members:modify")
+            .match_body(Matcher::Json(serde_json::json!({
+                "resourceNamesToAdd": ["people/c4"],
+                "resourceNamesToRemove": ["people/c1"],
+            })))
+            .with_body("{}")
+            .create_async()
+            .await;
+        let cy = known("c2", typed(Some("Cy"), ""));
+        let edit = Contact {
+            members: Some(vec![cy.clone(), typed(None, "d@x.de")]),
+            ..group_named("Friends")
+        };
+        let saved = update_contact_group(&fixture_state(&server.url()), edit).await;
+        let di = known("c4", typed(None, "d@x.de"));
+        assert_eq!(saved.unwrap().members, Some(vec![cy, di]));
+        modified.assert_async().await;
+    }
+
     /// A members-only edit is one write, and a member found is kept.
     #[tokio::test]
     async fn a_members_only_edit_writes_once() {
         let mut server = Server::new_async().await;
-        let _searches = searches(&mut server, 200).await;
         let _existing = group_as_it_stands(&mut server).await;
         let renamed = never(&mut server, "PUT", r"^/contactGroups/g1").await;
         let modified = server
@@ -2812,17 +2956,21 @@ mod tests {
         modified.assert_async().await;
     }
 
-    /// A search that got no answer changes nothing — above all, it takes no
+    /// A read that got no answer changes nothing — above all, it takes no
     /// member out of the group.
     #[tokio::test]
     async fn a_group_edit_finds_its_members_before_it_writes() {
         for status in [429, 500] {
             let mut server = Server::new_async().await;
-            let _searches = searches(&mut server, status).await;
+            let _people = people(&mut server, status).await;
             let _existing = group_as_it_stands(&mut server).await;
             let renamed = never(&mut server, "PUT", r"^/contactGroups/g1").await;
             let modified = never(&mut server, "POST", r"^/contactGroups/g1/members:modify").await;
-            let err = update_contact_group(&fixture_state(&server.url()), group_named("Renamed"))
+            let edit = Contact {
+                members: Some([members(), vec![typed(None, "x@x.de")]].concat()),
+                ..group_named("Renamed")
+            };
+            let err = update_contact_group(&fixture_state(&server.url()), edit)
                 .await
                 .unwrap_err();
             match (status, &err) {
@@ -2840,7 +2988,6 @@ mod tests {
     async fn a_group_edit_whose_members_did_not_land() {
         for (name, saved_in_part) in [("Renamed", true), ("Friends", false)] {
             let mut server = Server::new_async().await;
-            let _searches = searches(&mut server, 200).await;
             let _existing = group_as_it_stands(&mut server).await;
             let renamed = server
                 .mock("PUT", "/contactGroups/g1")
@@ -2877,7 +3024,6 @@ mod tests {
     async fn a_group_changed_since_it_was_read_is_a_conflict() {
         for (seen, goes) in [(Some("e1"), true), (Some("e0"), false), (None, true)] {
             let mut server = Server::new_async().await;
-            let _searches = searches(&mut server, 200).await;
             let _existing = group_as_it_stands(&mut server).await;
             let renamed = server
                 .mock("PUT", "/contactGroups/g1")
@@ -3068,16 +3214,10 @@ mod tests {
     }
 
     /// Two busy sources named two waits: the search keeps the longer, the
-    /// account's to wait out (§9.4.5a), also where it looks up a group's
-    /// members (strict).
+    /// account's to wait out (§9.4.5a).
     #[tokio::test]
     async fn a_search_where_two_sources_are_busy_keeps_the_longer_wait() {
-        for (strict, personal, other) in [
-            (false, "600", "30"),
-            (false, "30", "600"),
-            (true, "600", "30"),
-            (true, "30", "600"),
-        ] {
+        for (personal, other) in [("600", "30"), ("30", "600")] {
             let mut server = Server::new_async().await;
             let _personal = server
                 .mock("GET", Matcher::Regex(r"^/people:searchContacts\?".into()))
@@ -3100,51 +3240,10 @@ mod tests {
                 .with_body(r#"{"error":{"status":"FAILED_PRECONDITION"}}"#)
                 .create_async()
                 .await;
-            match search_sources(&fixture_state(&server.url()), "a@x.de", strict).await {
+            match search_contacts(&fixture_state(&server.url()), "a@x.de").await {
                 Err(GoogleError::Busy { retry_after, .. }) => assert_eq!(
                     retry_after,
                     Some(std::time::Duration::from_secs(600)),
-                    "{strict} {personal} {other}"
-                ),
-                other_result => panic!("{strict} {personal} {other}: {other_result:?}"),
-            }
-        }
-    }
-
-    /// A group's member lookup where one source is busy and another failed
-    /// otherwise: the busy one fails it, its wait the account's (§9.4.5a),
-    /// whichever source comes first.
-    #[tokio::test]
-    async fn a_member_lookup_names_the_busy_source_before_another_failure() {
-        for (personal, other) in [(429, 500), (500, 429)] {
-            let mut server = Server::new_async().await;
-            let answer = |status: usize| (status, if status == 429 { "30" } else { "" });
-            let mut mocks = Vec::new();
-            for (path, (status, wait)) in [
-                (r"^/people:searchContacts\?", answer(personal)),
-                (r"^/otherContacts:search\?", answer(other)),
-            ] {
-                let mut mock = server
-                    .mock("GET", Matcher::Regex(path.into()))
-                    .with_status(status);
-                if !wait.is_empty() {
-                    mock = mock.with_header("retry-after", wait);
-                }
-                mocks.push(mock.create_async().await);
-            }
-            let _directory = server
-                .mock(
-                    "GET",
-                    Matcher::Regex(r"^/people:searchDirectoryPeople\?".into()),
-                )
-                .with_status(400)
-                .with_body(r#"{"error":{"status":"FAILED_PRECONDITION"}}"#)
-                .create_async()
-                .await;
-            match search_sources(&fixture_state(&server.url()), "a@x.de", true).await {
-                Err(GoogleError::Busy { retry_after, .. }) => assert_eq!(
-                    retry_after,
-                    Some(std::time::Duration::from_secs(30)),
                     "{personal} {other}"
                 ),
                 other_result => panic!("{personal} {other}: {other_result:?}"),
@@ -3152,59 +3251,10 @@ mod tests {
         }
     }
 
-    /// A group's member lookup where one source answered and another gave no
-    /// answer: the member may sit in the silent one, so the lookup fails,
-    /// busy with its wait or with the failure (decision 270, §9.4.5a). The
-    /// typeahead keeps what the answering source found.
-    #[tokio::test]
-    async fn a_member_lookup_fails_on_a_silent_source_where_another_answered() {
-        for (other, wait) in [(429, "30"), (500, "")] {
-            let mut server = Server::new_async().await;
-            let _personal = server
-                .mock("GET", Matcher::Regex(r"^/people:searchContacts\?".into()))
-                .with_status(200)
-                .with_body(
-                    r#"{"results":[{"person":{"resourceName":"people/c1","emailAddresses":[{"value":"a@x.de"}]}}]}"#,
-                )
-                .create_async()
-                .await;
-            let mut silent = server
-                .mock("GET", Matcher::Regex(r"^/otherContacts:search\?".into()))
-                .with_status(other);
-            if !wait.is_empty() {
-                silent = silent.with_header("retry-after", wait);
-            }
-            let _other = silent.create_async().await;
-            let _directory = server
-                .mock(
-                    "GET",
-                    Matcher::Regex(r"^/people:searchDirectoryPeople\?".into()),
-                )
-                .with_status(400)
-                .with_body(r#"{"error":{"status":"FAILED_PRECONDITION"}}"#)
-                .create_async()
-                .await;
-            let state = fixture_state(&server.url());
-            match (other, search_sources(&state, "a@x.de", true).await) {
-                (429, Err(GoogleError::Busy { retry_after, .. })) => {
-                    assert_eq!(retry_after, Some(std::time::Duration::from_secs(30)));
-                }
-                (500, Err(GoogleError::Http { status: 500, .. })) => {}
-                (_, result) => panic!("strict, other {other}: {result:?}"),
-            }
-            let hits = search_sources(&state, "a@x.de", false).await;
-            assert!(
-                matches!(&hits, Ok(rows) if rows.len() == 1),
-                "typeahead, other {other}: {hits:?}"
-            );
-        }
-    }
-
     /// A sign-in through the build's own registration never asks for the
     /// directory scope. Such an account reads the directory as empty, the way
-    /// a personal account does, and the typeahead and a group's member lookup
-    /// still find its own contacts. The body is Google's answer to a scope not
-    /// granted.
+    /// a personal account does, and the typeahead still finds its own contacts.
+    /// The body is Google's answer to a scope not granted.
     #[tokio::test]
     async fn a_directory_scope_not_granted_reads_as_no_directory() {
         let not_granted = r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"message":"Insufficient Permission","domain":"global","reason":"insufficientPermissions"}],"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"googleapis.com","metadata":{"service":"people.googleapis.com","method":"google.people.v1.PeopleService.ListDirectoryPeople"}}]}}"#;
@@ -3245,13 +3295,8 @@ mod tests {
 
         let listed = get_contacts(&state, GOOGLE_DIRECTORY_LIST_ID).await;
         assert!(matches!(&listed, Ok(rows) if rows.is_empty()), "{listed:?}");
-        for strict in [false, true] {
-            let hits = search_sources(&state, "a@x.de", strict).await;
-            assert!(
-                matches!(&hits, Ok(rows) if rows.len() == 1),
-                "strict {strict}: {hits:?}"
-            );
-        }
+        let hits = search_contacts(&state, "a@x.de").await;
+        assert!(matches!(&hits, Ok(rows) if rows.len() == 1), "{hits:?}");
     }
 
     /// A listing of Other Contacts Google turns away for throttling is an
