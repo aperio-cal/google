@@ -1350,11 +1350,25 @@ fn send_updates_param(notify: bool) -> &'static str {
     }
 }
 
-/// `POST /freeBusy` — attendee availability. Returns one [`FreeBusy`] per
-/// requested email the API answered for; an email Google can't see (no
-/// permission / unknown) is simply omitted (the host reads that as
-/// "couldn't determine").
+/// Of how many calendars Google tells in one answer.
+const CALENDARS_AT_ONCE: usize = 50;
+
+/// `POST /freeBusy` — attendee availability, one [`FreeBusy`] per requested
+/// address. For one whose calendar it cannot see Google gives `errors` beside an
+/// empty `busy`: nothing is known of that one, which is not the same as free.
 pub async fn query_free_busy(
+    state: &ApiState,
+    emails: &[&str],
+    range: DateRange,
+) -> GoogleResult<Vec<FreeBusy>> {
+    let mut out = Vec::new();
+    for emails in emails.chunks(CALENDARS_AT_ONCE) {
+        out.extend(free_busy_of(state, emails, range).await?);
+    }
+    Ok(out)
+}
+
+async fn free_busy_of(
     state: &ApiState,
     emails: &[&str],
     range: DateRange,
@@ -1367,19 +1381,9 @@ pub async fn query_free_busy(
     let resp: FreeBusyResponse = state.post_json("/freeBusy", &body).await?;
     Ok(emails
         .iter()
-        .filter_map(|email| {
-            let cal = resp.calendars.get(*email)?;
-            Some(FreeBusy {
-                email: (*email).to_string(),
-                slots: cal
-                    .busy
-                    .iter()
-                    .map(|b| FreeBusySlot {
-                        start: b.start,
-                        end: b.end,
-                    })
-                    .collect(),
-            })
+        .map(|email| FreeBusy {
+            email: (*email).to_string(),
+            slots: resp.slots(email),
         })
         .collect())
 }
@@ -1545,12 +1549,65 @@ struct FreeBusyItem<'a> {
 struct FreeBusyResponse {
     #[serde(default)]
     calendars: std::collections::HashMap<String, FreeBusyCalendar>,
+    #[serde(default)]
+    groups: std::collections::HashMap<String, FreeBusyGroup>,
+}
+
+impl FreeBusyResponse {
+    /// When `email` is busy: a calendar, or a group of them. `None` where that is not known.
+    fn slots(&self, email: &str) -> Option<Vec<FreeBusySlot>> {
+        if let Some(calendar) = of_address(&self.calendars, email) {
+            return calendar.slots();
+        }
+        let group = of_address(&self.groups, email)?;
+        let of_member = |id: &String| of_address(&self.calendars, id)?.slots();
+        let members: Vec<_> = group.calendars.iter().map(of_member).collect();
+        let is_known =
+            group.errors.is_empty() && !members.is_empty() && members.iter().all(Option::is_some);
+        let busy: Vec<FreeBusySlot> = members.into_iter().flatten().flatten().collect();
+        // One busy time is known, whatever else is not.
+        (is_known || !busy.is_empty()).then_some(busy)
+    }
+}
+
+/// What the answer has under `email`, however it is spelled there.
+fn of_address<'a, T>(
+    answers: &'a std::collections::HashMap<String, T>,
+    email: &str,
+) -> Option<&'a T> {
+    let mut answers = answers.iter();
+    answers
+        .find(|(id, _)| id.eq_ignore_ascii_case(email))
+        .map(|(_, answer)| answer)
+}
+
+/// The calendars an address stands for that is a group.
+#[derive(Deserialize)]
+struct FreeBusyGroup {
+    #[serde(default)]
+    calendars: Vec<String>,
+    #[serde(default)]
+    errors: Vec<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
 struct FreeBusyCalendar {
     #[serde(default)]
     busy: Vec<BusyPeriod>,
+    /// Why it was not computed, as `notFound` for a calendar nobody may see.
+    #[serde(default)]
+    errors: Vec<serde::de::IgnoredAny>,
+}
+
+impl FreeBusyCalendar {
+    fn slots(&self) -> Option<Vec<FreeBusySlot>> {
+        let slot = |busy: &BusyPeriod| FreeBusySlot {
+            start: busy.start,
+            end: busy.end,
+        };
+        let is_known = self.errors.is_empty();
+        is_known.then(|| self.busy.iter().map(slot).collect())
+    }
 }
 
 #[derive(Deserialize)]
@@ -3022,17 +3079,125 @@ mod tests {
         m.assert_async().await;
         assert_eq!(fb.len(), 2);
         let alice = fb.iter().find(|f| f.email == "alice@example.com").unwrap();
-        assert_eq!(alice.slots.len(), 1);
-        assert_eq!(
-            alice.slots[0].start.to_rfc3339(),
-            "2026-05-25T10:00:00+00:00"
+        let busy = alice.slots.as_ref().unwrap();
+        assert_eq!(busy.len(), 1);
+        assert_eq!(busy[0].start.to_rfc3339(), "2026-05-25T10:00:00+00:00");
+        let bob = fb.iter().find(|f| f.email == "bob@example.com").unwrap();
+        assert_eq!(bob.slots, Some(Vec::new()));
+    }
+
+    /// Of a group it names the members, and of them it tells like of anybody.
+    #[test]
+    fn a_group_is_busy_while_one_of_it_is() {
+        let answer: FreeBusyResponse = serde_json::from_value(serde_json::json!({
+            "groups": {
+                "team@example.com": { "calendars": ["free@example.com", "busy@example.com"] },
+                "idle@example.com": { "calendars": ["free@example.com"] },
+                "partly@example.com": { "calendars": ["free@example.com", "gone@example.com"] },
+                "mixed@example.com": { "calendars": ["gone@example.com", "busy@example.com"] },
+                "huge@example.com": { "errors": [{ "reason": "groupTooBig" }] },
+                "empty@example.com": { "calendars": [] }
+            },
+            "calendars": {
+                "free@example.com": { "busy": [] },
+                "busy@example.com": { "busy": [
+                    { "start": "2026-05-25T10:00:00Z", "end": "2026-05-25T11:00:00Z" }
+                ] },
+                "gone@example.com": { "errors": [{ "reason": "notFound" }], "busy": [] }
+            }
+        }))
+        .unwrap();
+        for (group, busy) in [
+            ("Team@example.com", Some(1)),
+            ("idle@example.com", Some(0)),
+            ("partly@example.com", None),
+            ("mixed@example.com", Some(1)),
+            ("huge@example.com", None),
+            ("empty@example.com", None),
+        ] {
+            let slots = answer.slots(group);
+            assert_eq!(slots.map(|slots| slots.len()), busy, "{group}");
+        }
+    }
+
+    /// Google tells of fifty calendars in one answer at most.
+    #[tokio::test]
+    async fn many_guests_are_asked_about_in_several_questions() {
+        let mut server = mockito::Server::new_async().await;
+        let emails: Vec<String> = (1..=51).map(|n| format!("guest{n}@example.com")).collect();
+        let emails: Vec<&str> = emails.iter().map(String::as_str).collect();
+        let mut asked = Vec::new();
+        for emails in emails.chunks(50) {
+            let items: Vec<_> = emails
+                .iter()
+                .map(|id| serde_json::json!({ "id": id }))
+                .collect();
+            let calendars: serde_json::Map<_, _> = emails
+                .iter()
+                .map(|id| (id.to_string(), serde_json::json!({ "busy": [] })))
+                .collect();
+            let mock = server
+                .mock("POST", "/freeBusy")
+                .match_body(mockito::Matcher::PartialJson(
+                    serde_json::json!({ "items": items }),
+                ))
+                .with_body(serde_json::json!({ "calendars": calendars }).to_string())
+                .create_async();
+            asked.push(mock.await);
+        }
+        let range = DateRange::new(
+            chrono::Utc.with_ymd_and_hms(2026, 5, 25, 9, 0, 0).unwrap(),
+            chrono::Utc.with_ymd_and_hms(2026, 5, 25, 17, 0, 0).unwrap(),
         );
-        assert!(fb
-            .iter()
-            .find(|f| f.email == "bob@example.com")
-            .unwrap()
-            .slots
-            .is_empty());
+        let fb = query_free_busy(&fixture_state(&server.url()), &emails, range)
+            .await
+            .unwrap();
+        for mock in asked {
+            mock.assert_async().await;
+        }
+        assert_eq!(fb.len(), 51);
+        assert!(fb.iter().all(|it| it.slots == Some(Vec::new())));
+    }
+
+    /// Google gives a calendar it cannot see with an error and nothing busy. Nobody is free
+    /// for that.
+    #[tokio::test]
+    async fn whoever_google_cannot_see_is_not_free() {
+        let mut server = mockito::Server::new_async().await;
+        let _m = server
+            .mock("POST", "/freeBusy")
+            .with_status(200)
+            .with_body(
+                r##"{ "calendars": {
+                    "stranger@example.com": {
+                      "errors": [ { "domain": "global", "reason": "notFound" } ],
+                      "busy": []
+                    },
+                    "bob@example.com": { "busy": [] }
+                } }"##,
+            )
+            .create_async()
+            .await;
+        let state = fixture_state(&server.url());
+        let range = DateRange::new(
+            chrono::Utc.with_ymd_and_hms(2026, 5, 25, 9, 0, 0).unwrap(),
+            chrono::Utc.with_ymd_and_hms(2026, 5, 25, 17, 0, 0).unwrap(),
+        );
+        let asked = [
+            "stranger@example.com",
+            "Bob@Example.com",
+            "gone@example.com",
+        ];
+        let fb = query_free_busy(&state, &asked, range).await.unwrap();
+        let said: Vec<_> = fb.into_iter().map(|it| (it.email, it.slots)).collect();
+        assert_eq!(
+            said,
+            [
+                ("stranger@example.com".to_string(), None),
+                ("Bob@Example.com".to_string(), Some(Vec::new())),
+                ("gone@example.com".to_string(), None),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -3872,10 +4037,10 @@ mod tests {
             all_day: true,
             start: local_midnight(first),
             end: local_midnight(first.succ_opt().unwrap()),
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=DAILY;UNTIL=20260810".into(),
-                exceptions: Vec::new(),
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=DAILY;UNTIL=20260810".into(),
+                Vec::new(),
+            )),
             truncate_tail_overrides: true,
             ..moved_override()
         };

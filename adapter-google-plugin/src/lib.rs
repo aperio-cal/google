@@ -1198,6 +1198,7 @@ mod tests {
         let reminders = manifest().reminders;
         assert!(!reminders.after_start);
         assert!(!reminders.before_end);
+        assert!(reminders.email && !reminders.fixed_time);
     }
 
     #[test]

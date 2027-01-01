@@ -682,10 +682,7 @@ pub fn map_event(entry: EventEntry, calendar_id: &str) -> GoogleResult<Option<Ev
         Some(lines) => read_recurrence(&entry.id, lines, all_day, series_zone),
         None => (None, Vec::new()),
     };
-    let recurrence = rrule.map(|r| EventRecurrence {
-        rrule: r,
-        exceptions,
-    });
+    let recurrence = rrule.map(|r| EventRecurrence::new(r, exceptions));
     // The zones of the event's two edges (DESIGN-event-time-zone.md, T3),
     // read by the core's one rule: blank and the UTC names are none, every
     // other name stays as Google wrote it, so a save writes back what was
@@ -1416,10 +1413,10 @@ mod tests {
             start: Utc.with_ymd_and_hms(2026, 11, 2, 9, 0, 0).unwrap(),
             end: Utc.with_ymd_and_hms(2026, 11, 2, 10, 0, 0).unwrap(),
             all_day: false,
-            recurrence: Some(cal_core::EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-                exceptions: vec![],
-            }),
+            recurrence: Some(cal_core::EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO".into(),
+                vec![],
+            )),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             color_label: None,
@@ -1805,10 +1802,7 @@ mod tests {
 
         // A rule still there is written as lines, the signal or not.
         let repeating = Event {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: vec![],
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), vec![])),
             ..ev.clone()
         };
         let body = serde_json::to_value(event_to_body(&repeating)).unwrap();
@@ -1957,10 +1951,10 @@ mod tests {
             start: Utc.with_ymd_and_hms(2025, 12, 15, 0, 0, 0).unwrap(),
             end: Utc.with_ymd_and_hms(2025, 12, 15, 1, 0, 0).unwrap(),
             all_day: false,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=MONTHLY;BYDAY=2SU".into(),
-                exceptions: vec![],
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=MONTHLY;BYDAY=2SU".into(),
+                vec![],
+            )),
             tzid: Some("America/New_York".into()),
             end_tzid: Some("America/New_York".into()),
             color_label: None,
@@ -2017,10 +2011,7 @@ mod tests {
             start: midnight.with_timezone(&Utc),
             end: (midnight + chrono::Duration::days(1)).with_timezone(&Utc),
             all_day: true,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-                exceptions: vec![],
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY;BYDAY=MO".into(), vec![])),
             tzid: Some("America/New_York".into()),
             end_tzid: Some("America/New_York".into()),
             color_label: None,
@@ -2214,10 +2205,10 @@ mod tests {
                 start + chrono::Duration::hours(1)
             },
             all_day,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO;COUNT=6".into(),
-                exceptions: vec![start + week, start + week * 3],
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=6".into(),
+                vec![start + week, start + week * 3],
+            )),
             tzid: (!all_day).then(|| "Europe/Berlin".to_string()),
             end_tzid: (!all_day).then(|| "Europe/Berlin".to_string()),
             color_label: None,
@@ -2453,10 +2444,10 @@ mod tests {
             start: Utc.with_ymd_and_hms(2026, 5, 25, 18, 0, 0).unwrap(),
             end: Utc.with_ymd_and_hms(2026, 5, 25, 19, 0, 0).unwrap(),
             all_day: false,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO".into(),
-                exceptions: vec![Utc.with_ymd_and_hms(2026, 6, 1, 18, 0, 0).unwrap()],
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO".into(),
+                vec![Utc.with_ymd_and_hms(2026, 6, 1, 18, 0, 0).unwrap()],
+            )),
             tzid: None,
             end_tzid: None,
             color_label: None,
@@ -2773,10 +2764,7 @@ mod tests {
     /// The written lines, as Google's export spells them, for a series that
     /// repeats in `zone` (timed) or on days (`None`).
     fn written(exceptions: Vec<DateTime<Utc>>, zone: Option<&str>) -> Vec<String> {
-        let rec = EventRecurrence {
-            rrule: "FREQ=DAILY".into(),
-            exceptions,
-        };
+        let rec = EventRecurrence::new("FREQ=DAILY".into(), exceptions);
         recurrence_to_lines(&rec, zone.is_none(), zone)
     }
 
@@ -3137,10 +3125,10 @@ mod tests {
         let series = Event {
             start: Utc.with_ymd_and_hms(2026, 5, 25, 7, 0, 0).unwrap(),
             end: Utc.with_ymd_and_hms(2026, 5, 25, 9, 0, 0).unwrap(),
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: vec![Utc.with_ymd_and_hms(2026, 6, 1, 7, 0, 0).unwrap()],
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY".into(),
+                vec![Utc.with_ymd_and_hms(2026, 6, 1, 7, 0, 0).unwrap()],
+            )),
             ..zoned_single("Europe/Berlin", "Europe/London")
         };
         let json = serde_json::to_value(event_to_body(&series)).unwrap();
@@ -3262,10 +3250,7 @@ mod tests {
         assert_eq!(lower["start"]["timeZone"], "Europe/Berlin", "{lower}");
         assert_eq!(lower["end"]["timeZone"], "US/Eastern", "{lower}");
         let series = NewEvent {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY".into(),
-                exceptions: vec![],
-            }),
+            recurrence: Some(EventRecurrence::new("FREQ=WEEKLY".into(), vec![])),
             ..new_single(Some("Customized Time Zone"), Some("Customized Time Zone"))
         };
         let json = serde_json::to_value(new_event_to_body(&series)).unwrap();
