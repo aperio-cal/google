@@ -25,6 +25,9 @@
     "deletions_in_steps": true,
     "takes_changed_occurrences": true
   },
+  "reminders": {
+    "email": true
+  },
   "tasks": {
     "task_time_of_day": false,
     "one_task_date": true,

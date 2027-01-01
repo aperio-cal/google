@@ -1253,10 +1253,10 @@ mod tests {
             start: at("2026-11-02T09:00:00Z"),
             end: at("2026-11-02T10:00:00Z"),
             all_day: false,
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=WEEKLY;BYDAY=MO;COUNT=6".into(),
-                exceptions: deleted,
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=WEEKLY;BYDAY=MO;COUNT=6".into(),
+                deleted,
+            )),
             tzid: Some("Europe/Berlin".into()),
             end_tzid: Some("Europe/Berlin".into()),
             color_label: None,
@@ -2871,10 +2871,10 @@ mod tests {
         .collect();
         let deleted = [slot_at(&shape, 0), slot_at(&shape, 2)];
         let event = || NewEvent {
-            recurrence: Some(EventRecurrence {
-                rrule: "FREQ=DAILY;BYHOUR=10,14;BYMINUTE=0,40;COUNT=4".into(),
-                exceptions: deleted.to_vec(),
-            }),
+            recurrence: Some(EventRecurrence::new(
+                "FREQ=DAILY;BYHOUR=10,14;BYMINUTE=0,40;COUNT=4".into(),
+                deleted.to_vec(),
+            )),
             ..series(vec![], false)
         };
         let fake = Fake::new(shape.clone(), vec![(Cancel, 1, Fault::Unreached)]);
