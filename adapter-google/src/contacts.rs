@@ -1015,9 +1015,10 @@ async fn group_with_members(state: &ApiState, id: &str) -> GoogleResult<ContactG
 /// Those of `members` who are in the address book, with the resource name by which a group has
 /// them. Whoever is among `existing` has it, and so does whoever it still names in the book:
 /// Google may give a person another one. Anybody else is found by an address, of several with
-/// that address the one of the same name, and of those one who is not named yet. Somebody asked
-/// for twice is answered twice, so nobody takes them for missing. An address of nobody is left
-/// out: Google takes only people of the address book into a group.
+/// that address the one of the same name, and of those one who is not named yet. Who was a member
+/// already is nobody of another name or address, unless that one is in the group too: then it is
+/// them. Somebody asked for twice is answered twice, so nobody takes them for missing. An address
+/// of nobody is left out: Google takes only people of the address book into a group.
 async fn known_members(
     state: &ApiState,
     members: Vec<GroupMember>,
@@ -1044,19 +1045,19 @@ async fn known_members(
             known.push(member);
             continue;
         }
-        let has_it = people.iter().filter(|it| has_address(it, &member.email));
-        let has_it: Vec<&Person> = has_it.collect();
-        let is_called_so =
-            |person: &&Person| member.name.as_deref() == Some(&best_display_name(person));
-        let so_called: Vec<&Person> = has_it.iter().copied().filter(is_called_so).collect();
-        let may_be = match so_called.is_empty() {
-            true => has_it,
-            false => so_called,
+        let fits = |person: &&Person| {
+            let has_it = has_address(person, &member.email);
+            let is_called_so = member.name.as_deref() == Some(&best_display_name(person));
+            let may_be = match &member.reference {
+                Some(_) if existing.contains(&person.resource_name) => has_it || is_called_so,
+                Some(_) => has_it && is_called_so,
+                None => has_it,
+            };
+            let is_taken = taken.contains(&person.resource_name);
+            may_be.then_some((!is_called_so, is_taken, !has_it))
         };
-        let mut free = may_be
-            .iter()
-            .filter(|it| !taken.contains(&it.resource_name));
-        let Some(person) = free.next().or(may_be.first()) else {
+        let fitting = people.iter().filter_map(|it| Some((fits(&it)?, it)));
+        let Some((_, person)) = fitting.min_by_key(|(how, _)| *how) else {
             continue;
         };
         taken.insert(person.resource_name.clone());
@@ -2782,6 +2783,7 @@ mod tests {
             (vec![known("c3", bo.clone()), bo.clone()], "c3"),
             // Whom Google calls something else by now is found again.
             (vec![known("c9", bo)], "c3"),
+            (vec![known("c9", typed(Some("Eve"), "x@x.de"))], ""),
             (
                 vec![typed(None, "D@x.de"), typed(None, "nobody@x.de")],
                 "c4",
@@ -2790,8 +2792,27 @@ mod tests {
             let members = known_members(&state, asked.clone(), &[]).await.unwrap();
             let ids = references(&members).join(" ").replace("people/", "");
             assert_eq!(ids, found, "{asked:?}");
-            let nobody = asked.iter().filter(|it| it.email == "nobody@x.de").count();
+            let is_nobody =
+                |it: &&GroupMember| it.email == "nobody@x.de" || it.name.as_deref() == Some("Eve");
+            let nobody = asked.iter().filter(is_nobody).count();
             assert_eq!(members.len(), asked.len() - nobody, "{asked:?}");
+        }
+    }
+
+    /// Whom Google calls something else by now is still in the group, with an address or without.
+    #[tokio::test]
+    async fn a_member_of_another_name_is_found_in_the_group() {
+        let mut server = Server::new_async().await;
+        let _people = people(&mut server, 200).await;
+        let state = fixture_state(&server.url());
+        let in_it = ["people/c2".to_owned(), "people/c4".to_owned()];
+        for (asked, found) in [
+            (typed(Some("Cy"), ""), "people/c2"),
+            (typed(Some("Diana"), "d@x.de"), "people/c4"),
+            (typed(Some("Bo"), "x@x.de"), "people/c3"),
+        ] {
+            let members = known_members(&state, vec![known("c9", asked)], &in_it).await;
+            assert_eq!(references(&members.unwrap()), [found]);
         }
     }
 
