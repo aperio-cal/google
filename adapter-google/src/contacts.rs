@@ -914,7 +914,7 @@ fn google_date_parts(date: &PersonDate) -> serde_json::Value {
 async fn create_contact_group(state: &ApiState, new: NewContact) -> GoogleResult<Contact> {
     // The members are found before anything is written (decision 270): a
     // read that got no answer leaves nothing created.
-    let members = known_members(state, new.members.unwrap_or_default()).await?;
+    let members = known_members(state, new.members.unwrap_or_default(), &[]).await?;
     let url = format!("{}/contactGroups", state.people_base);
     let body = serde_json::json!({
         "contactGroup": {
@@ -935,15 +935,8 @@ async fn create_contact_group(state: &ApiState, new: NewContact) -> GoogleResult
 async fn update_contact_group(state: &ApiState, contact: Contact) -> GoogleResult<Contact> {
     // Everything is read before anything is written (decision 270): a read
     // that got no answer leaves nothing changed. Diff membership against
-    // what the server currently has — a `GET ?maxMembers=N` returns the
-    // members, and the name.
-    let existing_url = format!(
-        "{}/{}?maxMembers=1000&groupFields=name,groupType,memberCount,metadata",
-        state.people_base, contact.id,
-    );
-    let existing: ContactGroup = get_absolute(state, &existing_url)
-        .await
-        .map_err(read_before_write)?;
+    // what the server currently has.
+    let existing = group_with_members(state, &contact.id).await?;
     // The name goes out with the group's version, its members without one: what
     // somebody else put into the group since would go again.
     if let (Some(seen), Some(held)) = (&contact.etag, &existing.etag) {
@@ -957,7 +950,8 @@ async fn update_contact_group(state: &ApiState, contact: Contact) -> GoogleResul
     let existing_member_ids: Vec<String> =
         existing.member_resource_names.clone().unwrap_or_default();
 
-    let members = known_members(state, contact.members.clone().unwrap_or_default()).await?;
+    let members = contact.members.clone().unwrap_or_default();
+    let members = known_members(state, members, &existing_member_ids).await?;
     let desired_member_ids = references(&members);
 
     let to_add: Vec<String> = desired_member_ids
@@ -1001,36 +995,68 @@ async fn update_contact_group(state: &ApiState, contact: Contact) -> GoogleResul
     Ok(group_to_contact(group, members, GOOGLE_CONTACT_LIST_ID))
 }
 
-/// Those of `members` who are in the address book, each once and with the resource name by which
-/// a group has them. Whoever came from Google has it; whoever was typed is found by an address,
-/// of several with that address one of the same name first. An address of nobody is left out:
-/// Google takes only people of the address book into a group.
+/// A group with everybody in it. Google names as many as it is asked for, and how many there are.
+async fn group_with_members(state: &ApiState, id: &str) -> GoogleResult<ContactGroup> {
+    let mut asked = MEMBERS_AT_ONCE;
+    loop {
+        let url = format!(
+            "{}/{id}?maxMembers={asked}&groupFields=name,groupType,memberCount,metadata",
+            state.people_base,
+        );
+        let group: ContactGroup = get_absolute(state, &url).await.map_err(read_before_write)?;
+        let there = group.member_count.unwrap_or(0);
+        if there <= asked {
+            return Ok(group);
+        }
+        asked = there;
+    }
+}
+
+/// Those of `members` who are in the address book, with the resource name by which a group has
+/// them. Whoever is among `existing` has it, and so does whoever it still names in the book:
+/// Google may give a person another one. Anybody else is found by an address, of several with
+/// that address the one of the same name, and of those one who is not named yet. Somebody asked
+/// for twice is answered twice, so nobody takes them for missing. An address of nobody is left
+/// out: Google takes only people of the address book into a group.
 async fn known_members(
     state: &ApiState,
     members: Vec<GroupMember>,
+    existing: &[String],
 ) -> GoogleResult<Vec<GroupMember>> {
-    let people = match members.iter().any(|member| member.reference.is_none()) {
-        true => list_all_people(state).await?,
-        false => Vec::new(),
+    let is_in = |it: &GroupMember| {
+        it.reference
+            .as_ref()
+            .is_some_and(|it| existing.contains(it))
     };
-    let mut taken: HashSet<String> = members
-        .iter()
-        .filter_map(|it| it.reference.clone())
-        .collect();
+    if members.iter().all(is_in) {
+        return Ok(members);
+    }
+    let people = list_all_people(state).await?;
+    let stays = |it: &GroupMember| {
+        let named = |person: &Person| it.reference.as_ref() == Some(&person.resource_name);
+        is_in(it) || people.iter().any(named)
+    };
+    let stay = members.iter().filter(|it| stays(it));
+    let mut taken: HashSet<String> = stay.filter_map(|it| it.reference.clone()).collect();
     let mut known = Vec::with_capacity(members.len());
     for member in members {
-        if member.reference.is_some() {
+        if stays(&member) {
             known.push(member);
             continue;
         }
-        let has_it = |person: &&Person| has_address(person, &member.email);
-        let free = people.iter().filter(has_it);
-        let free: Vec<_> = free
-            .filter(|it| !taken.contains(&it.resource_name))
-            .collect();
+        let has_it = people.iter().filter(|it| has_address(it, &member.email));
+        let has_it: Vec<&Person> = has_it.collect();
         let is_called_so =
-            |person: &&&Person| member.name.as_deref() == Some(&best_display_name(person));
-        let Some(person) = free.iter().find(is_called_so).or(free.first()) else {
+            |person: &&Person| member.name.as_deref() == Some(&best_display_name(person));
+        let so_called: Vec<&Person> = has_it.iter().copied().filter(is_called_so).collect();
+        let may_be = match so_called.is_empty() {
+            true => has_it,
+            false => so_called,
+        };
+        let mut free = may_be
+            .iter()
+            .filter(|it| !taken.contains(&it.resource_name));
+        let Some(person) = free.next().or(may_be.first()) else {
             continue;
         };
         taken.insert(person.resource_name.clone());
@@ -1042,11 +1068,11 @@ async fn known_members(
     Ok(known)
 }
 
+/// The resource names of `members`, each once.
 fn references(members: &[GroupMember]) -> Vec<String> {
-    members
-        .iter()
-        .filter_map(|member| member.reference.clone())
-        .collect()
+    let mut seen = HashSet::new();
+    let all = members.iter().filter_map(|it| it.reference.clone());
+    all.filter(|it| seen.insert(it.clone())).collect()
 }
 
 /// Whether `address` is one of those of `person`.
@@ -1056,21 +1082,33 @@ fn has_address(person: &Person, address: &str) -> bool {
     theirs.any(|it| it.trim().eq_ignore_ascii_case(address.trim()))
 }
 
+/// As many people as Google takes into a group and out of it with one request.
+const MEMBERS_AT_ONCE: usize = 1000;
+
 async fn apply_group_members_ids(
     state: &ApiState,
     group_resource_name: &str,
     to_add: &[String],
     to_remove: &[String],
 ) -> GoogleResult<()> {
-    if to_add.is_empty() && to_remove.is_empty() {
-        return Ok(());
-    }
     let url = format!("{}/{group_resource_name}/members:modify", state.people_base,);
-    let body = serde_json::json!({
-        "resourceNamesToAdd": to_add,
-        "resourceNamesToRemove": to_remove,
-    });
-    let _: serde_json::Value = post_absolute(state, &url, &body).await?;
+    let come = to_add.iter().map(|it| (it, true));
+    let all: Vec<(&String, bool)> = come.chain(to_remove.iter().map(|it| (it, false))).collect();
+    for (at, some) in all.chunks(MEMBERS_AT_ONCE).enumerate() {
+        let those = |comes: bool| -> Vec<&String> {
+            let those = some.iter().filter(|it| it.1 == comes);
+            those.map(|it| it.0).collect()
+        };
+        let body = serde_json::json!({
+            "resourceNamesToAdd": those(true),
+            "resourceNamesToRemove": those(false),
+        });
+        let sent: GoogleResult<serde_json::Value> = post_absolute(state, &url, &body).await;
+        sent.map_err(|err| match at {
+            0 => err,
+            _ => err.after_landed(cal_core::MEMBERS_STEP),
+        })?;
+    }
     Ok(())
 }
 
@@ -1778,6 +1816,8 @@ struct ContactGroup {
     /// Populated by `GET /contactGroups/{id}?maxMembers=N`.
     /// Each entry is a person resourceName.
     member_resource_names: Option<Vec<String>>,
+    /// How many it has, more than are named where fewer were asked for.
+    member_count: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2106,6 +2146,7 @@ mod tests {
             name: Some("Friends".into()),
             group_type: Some("USER_CONTACT_GROUP".into()),
             member_resource_names: None,
+            member_count: None,
         };
         let members = vec![typed(Some("Anna"), "anna@example.com")];
         let c = group_to_contact(g, members.clone(), GOOGLE_CONTACT_LIST_ID);
@@ -2736,15 +2777,58 @@ mod tests {
             (vec![di.clone()], "c4"),
             (vec![di.clone(), nameless.clone()], "c4 c3"),
             (vec![nameless.clone(), known("c3", bo.clone())], "c4 c3"),
-            (vec![known("c3", bo), di, nameless], "c3 c4"),
+            (vec![known("c3", bo.clone()), di, nameless], "c3 c4"),
+            // A second line for somebody is nobody else.
+            (vec![known("c3", bo.clone()), bo.clone()], "c3"),
+            // Whom Google calls something else by now is found again.
+            (vec![known("c9", bo)], "c3"),
             (
                 vec![typed(None, "D@x.de"), typed(None, "nobody@x.de")],
                 "c4",
             ),
         ] {
-            let members = known_members(&state, asked.clone()).await.unwrap();
+            let members = known_members(&state, asked.clone(), &[]).await.unwrap();
             let ids = references(&members).join(" ").replace("people/", "");
             assert_eq!(ids, found, "{asked:?}");
+            let nobody = asked.iter().filter(|it| it.email == "nobody@x.de").count();
+            assert_eq!(members.len(), asked.len() - nobody, "{asked:?}");
+        }
+    }
+
+    /// Google names a thousand members unless it is asked for more, and takes as many at once.
+    #[tokio::test]
+    async fn a_large_group_loses_whom_it_should() {
+        let mut server = Server::new_async().await;
+        let id = |at: usize| format!("people/c{at}");
+        let all: Vec<String> = (0..2500).map(id).collect();
+        let mut mocks = Vec::new();
+        for asked in [1000, 2500] {
+            let group = serde_json::json!({
+                "resourceName": "contactGroups/g1", "etag": "e1", "name": "Friends",
+                "memberCount": 2500, "memberResourceNames": all[..asked],
+            });
+            let path = format!(r"^/contactGroups/g1\?maxMembers={asked}&");
+            let mock = server.mock("GET", Matcher::Regex(path));
+            mocks.push(mock.with_body(group.to_string()).create_async().await);
+        }
+        for some in [1200..2200, 2200..2500] {
+            let gone: Vec<&String> = all[some].iter().collect();
+            let body = serde_json::json!({
+                "resourceNamesToAdd": [], "resourceNamesToRemove": gone,
+            });
+            let mock = server.mock("POST", "/contactGroups/g1/members:modify");
+            let mock = mock.match_body(Matcher::Json(body)).with_body("{}");
+            mocks.push(mock.create_async().await);
+        }
+        let stay = (0..1200).map(|at| known(&format!("c{at}"), typed(None, "")));
+        let edit = Contact {
+            members: Some(stay.collect()),
+            ..group_named("Friends")
+        };
+        let saved = update_contact_group(&fixture_state(&server.url()), edit).await;
+        assert_eq!(saved.unwrap().members.unwrap().len(), 1200);
+        for mock in mocks {
+            mock.assert_async().await;
         }
     }
 
