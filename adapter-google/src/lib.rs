@@ -495,14 +495,6 @@ impl ContactsFeature for GoogleAdapter {
             .map_err(to_write_error)
     }
 
-    async fn whole_contact(&self, contact: &Contact) -> CoreResult<Option<Contact>> {
-        if contact.members.is_none() {
-            return Ok(None);
-        }
-        let whole = contacts::whole_group(&self.state, contact).await;
-        whole.map(Some).map_err(to_core_error)
-    }
-
     async fn delete_contact(&self, contact: &ItemRef) -> CoreResult<()> {
         contacts::delete_contact(&self.state, &contact.id)
             .await
@@ -1331,20 +1323,12 @@ mod delta_tests {
     #[tokio::test]
     async fn a_contact_saved_in_part_says_what_is_missing() {
         let mut server = Server::new_async().await;
-        let _search = server
-            .mock("GET", Matcher::Regex(r"^/people:searchContacts\?".into()))
+        let _people = server
+            .mock("GET", Matcher::Regex(r"^/people/me/connections\?".into()))
             .with_status(200)
             .with_body(
-                r#"{"results":[{"person":{"resourceName":"people/c1","emailAddresses":[{"value":"a@x.de"}]}}]}"#,
+                r#"{"connections":[{"resourceName":"people/c1","emailAddresses":[{"value":"a@x.de"}]}]}"#,
             )
-            .create_async()
-            .await;
-        let _others = server
-            .mock(
-                "GET",
-                Matcher::Regex(r"^/(otherContacts:search|people:searchDirectoryPeople)\?".into()),
-            )
-            .with_status(403)
             .create_async()
             .await;
         let _created = server

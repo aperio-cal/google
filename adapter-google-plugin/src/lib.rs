@@ -514,14 +514,6 @@ unsafe extern "C" fn ffi_create_contact(
     })
 }
 
-unsafe extern "C" fn ffi_whole_contact(h: *mut c_void, a: *const u8, l: usize) -> PluginCallResult {
-    let contact: plugin_sdk::cal_core::Contact = match decode_args(a, l) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-    dispatch(h, move |p| async move { p.whole_contact(&contact).await })
-}
-
 unsafe extern "C" fn ffi_update_contact(
     h: *mut c_void,
     a: *const u8,
@@ -738,7 +730,6 @@ pub static CONTACTS_VTABLE: ContactsVtable = ContactsVtable {
     set_contact_photo: Some(ffi_set_contact_photo),
     delete_contact_photo: Some(ffi_delete_contact_photo),
     get_contacts_delta: Some(ffi_get_contacts_delta),
-    whole_contact: Some(ffi_whole_contact),
     ..ContactsVtable::empty()
 };
 
