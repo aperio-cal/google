@@ -359,6 +359,7 @@ fn map_task(entry: TaskEntry, list_id: &str) -> Task {
         updated_at,
         completed_at,
         etag: entry.etag,
+        unread_repeat: None,
         resurface_date,
         moved_from,
         series_id,
