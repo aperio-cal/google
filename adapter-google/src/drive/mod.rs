@@ -705,9 +705,8 @@ impl DriveSyncAdapter {
     /// Download the selected logs by their listed IDs with bounded
     /// concurrency — same shape as WebDAV's parallel GET batch. The
     /// orchestrator sorts chronologically before apply, so unordered
-    /// completion is fine. Error semantics per
-    /// [`dispose_log_download`]: one silent-skip case, everything
-    /// else fails the whole fetch.
+    /// completion is fine. One that Drive does not give out comes back
+    /// as unread and holds up no other ([`LogFile::gathered`]).
     async fn download_logs(
         &self,
         token: &str,
@@ -719,7 +718,8 @@ impl DriveSyncAdapter {
         const LOG_FETCH_CONCURRENCY: usize = 4;
         let results: Vec<SyncResult<Option<LogFile>>> = stream::iter(wanted)
             .map(|(name, id)| async move {
-                dispose_log_download(&name, files::download(&self.http, token, &id).await)
+                let read = files::download(&self.http, token, &id).await;
+                LogFile::gathered(name, read.map_err(drive_to_sync))
             })
             .buffer_unordered(LOG_FETCH_CONCURRENCY)
             .collect()
@@ -763,37 +763,16 @@ fn select_wanted_logs(
     wanted
 }
 
-/// Per-file disposition for a batched log download. Exactly one
-/// silent-skip case survives: `Ok(None)` — the file was listed but
-/// deleted (compactor) between list and GET; the next round sees a
-/// fresh listing. Every other failure fails the WHOLE fetch: the
-/// orchestrator advances the cursor from the returned logs only, so
-/// silently skipping a failed file would strand it below the cursor
-/// with no applied-length record — its events lost on this device
-/// forever. Failing the fetch serves stale and retries next round.
-fn dispose_log_download(
-    name: &LogFileName,
-    result: GoogleDriveResult<Option<Vec<u8>>>,
-) -> SyncResult<Option<LogFile>> {
-    match result {
-        Ok(Some(bytes)) => Ok(Some(LogFile {
-            name: name.clone(),
-            bytes,
-        })),
-        Ok(None) => {
-            debug!(name = %name.to_filename(), "log listed but gone before download");
-            Ok(None)
-        }
-        Err(err) => Err(drive_to_sync(err)),
-    }
-}
-
 /// What a refused or failed renewal of the token is to the sync. Google answers a sign-in
-/// it has withdrawn with 400, which is told in its words like every other status.
+/// it has withdrawn with 400.
 fn token_to_sync(err: GoogleError) -> SyncError {
     match err {
+        GoogleError::Http {
+            status: 400,
+            message,
+        } => SyncError::auth(message),
         GoogleError::Http { status, message } => {
-            SyncError::network(format!("HTTP {status}: {message}"))
+            SyncError::of_http(status, format!("HTTP {status}: {message}"))
         }
         GoogleError::Protocol(msg) => SyncError::protocol(msg),
         GoogleError::Network(msg) | GoogleError::Unreached(msg) | GoogleError::NotBuilt(msg) => {
@@ -811,7 +790,7 @@ fn drive_to_sync(err: GoogleDriveError) -> SyncError {
         GoogleDriveError::Config(msg) => SyncError::internal(msg),
         GoogleDriveError::Protocol(msg) => SyncError::protocol(msg),
         GoogleDriveError::Http { status, message } => {
-            SyncError::network(format!("HTTP {status}: {message}"))
+            SyncError::of_http(status, format!("HTTP {status}: {message}"))
         }
     }
 }
@@ -888,27 +867,6 @@ mod tests {
         ];
         let wanted = select_wanted_logs(&cursor, entries);
         assert_eq!(wanted, vec![(newer, "id-new".to_string())]);
-    }
-
-    #[test]
-    fn download_disposition_skips_only_the_listed_but_gone_race() {
-        let name = log_name(2_000, "peer");
-        // Bytes arrived → kept.
-        let kept = dispose_log_download(&name, Ok(Some(vec![1, 2, 3]))).unwrap();
-        assert_eq!(kept.map(|l| l.bytes), Some(vec![1, 2, 3]));
-        // Listed but 404 on download (compactor deleted it between
-        // list and GET) → the single silent skip.
-        assert!(dispose_log_download(&name, Ok(None)).unwrap().is_none());
-        // Any real failure fails the whole fetch so the cursor can
-        // never advance past a file the adapter withheld.
-        assert!(dispose_log_download(
-            &name,
-            Err(GoogleDriveError::Http {
-                status: 500,
-                message: "backend error".into(),
-            }),
-        )
-        .is_err());
     }
 
     #[test]

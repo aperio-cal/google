@@ -415,13 +415,26 @@ fn classify_response_text(status: u16, text: &str) -> GoogleDriveError {
     {
         return GoogleDriveError::Auth(text.chars().take(300).collect());
     }
-    if (400..500).contains(&status) {
-        return GoogleDriveError::Protocol(text.chars().take(300).collect());
+    let message = text.chars().take(300).collect();
+    // Drive says "forbidden" of too many requests as well. A full storage is none of them.
+    let of_requests = [
+        "ratelimitexceeded",
+        "dailylimitexceeded",
+        "\"quotaexceeded\"",
+    ];
+    let is_busy = status == 403 && of_requests.iter().any(|reason| lower.contains(reason));
+    match status {
+        _ if is_busy => {
+            return GoogleDriveError::Http {
+                status: 429,
+                message,
+            }
+        }
+        403 | 429 => {}
+        400..=499 => return GoogleDriveError::Protocol(message),
+        _ => {}
     }
-    GoogleDriveError::Http {
-        status,
-        message: text.chars().take(300).collect(),
-    }
+    GoogleDriveError::Http { status, message }
 }
 
 #[cfg(test)]
@@ -448,6 +461,22 @@ mod tests {
     fn classify_400_picks_protocol() {
         let err = classify_response_text(400, r#"{"error":{"code":400,"message":"Bad Request"}}"#);
         assert!(matches!(err, GoogleDriveError::Protocol(_)));
+    }
+
+    #[test]
+    fn too_many_requests_are_told_from_what_is_forbidden() {
+        let of = |reason: &str| {
+            let body = format!(r#"{{"error":{{"code":403,"errors":[{{"reason":"{reason}"}}]}}}}"#);
+            match classify_response_text(403, &body) {
+                GoogleDriveError::Http { status, .. } => status,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(of("userRateLimitExceeded"), 429);
+        assert_eq!(of("rateLimitExceeded"), 429);
+        assert_eq!(of("dailyLimitExceeded"), 429);
+        assert_eq!(of("storageQuotaExceeded"), 403);
+        assert_eq!(of("insufficientFilePermissions"), 403);
     }
 
     #[test]
